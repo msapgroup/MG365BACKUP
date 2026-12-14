@@ -1,4 +1,4 @@
-# MG365 Backup — Windows x64 test build 0.1
+# MG365 Backup — Windows x64 test build 0.2
 
 **Your Data. Your Backup. Your Control.**
 
@@ -78,12 +78,14 @@ Each point contains its own complete index of captured items. A deleted source i
 
 ## 7. Build locally (no GitHub Actions)
 
+Windows x64 is the first supported test target. A Linux build is planned after Windows and live Microsoft 365 validation. The Go engine and embedded web UI are designed to be portable; Linux service and packaging are not yet supported.
+
 Install Go 1.23 or later on a trusted development computer. Run `go test ./...`, `go vet ./...`, then `go build -trimpath -o MG365Backup.exe .` on x64 Windows, or cross-compile from Linux with `GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o MG365Backup.exe .`. The UI is embedded; no Go installation is needed to run the compiled EXE. The portable ZIP includes the source.
 
 ## 8. Known limits and testing checklist
 
 - Local tests verify full fallback, changed/deleted files, incremental and differential baselines, synthetic full with no source download, selected-file export from secondary, customer permissions, hold scope. Windows execution and live Entra/Graph access are unverified.
-- Current size cap is 128 MiB per item. Unsupported files, inaccessible resources and API errors can fail a resource; review every job, do not infer complete coverage.
+- No application-imposed file-size, total backup-size, resource-count, folder-depth or 24-hour job cap. Files use authenticated 1 MiB streaming encryption; previous encrypted files remain readable. Microsoft API limits, throttling and permissions, filesystem capacity, RAM for indexes, and network reliability still apply. Unsupported files, inaccessible resources and API errors can fail a resource; review every job, do not infer complete coverage. Large ZIP exports require temporary disk space and the browser may buffer downloads. Older 0.1 binaries cannot read new chunked blobs; back up state and repositories before upgrading.
 - Exchange captures accessible message MIME and metadata, calendar/contact JSON and top-level folder metadata, not all recoverable items, online archives or native restore semantics. SharePoint captures files and list field JSON, not complete versions, ACLs or site fidelity. Teams captures selected channel messages, replies and accessible channel files; private chats, recordings beyond backed-up files, hosted content and complete fidelity are not guaranteed.
 - No actual application screenshots in this package: browser capture was blocked by the execution environment. The running UI is embedded in the executable and source.
 - No native Windows service/installer, scheduled report delivery, automatic retention cleanup, DPAPI key protection, immutable storage enforcement, quota or certificate renewal automation. Do not rely on this preview for compliance obligations.

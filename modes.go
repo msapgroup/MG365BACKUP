@@ -1,10 +1,10 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 )
 
 func defaultType(s string) string {
@@ -72,16 +72,23 @@ func capturePoint(ctx context.Context, g *Graph, k []byte, c Customer, mode stri
 // Reused data is decrypted and hash-verified before recording it in a new point,
 // including copying to a newly configured secondary repository if necessary.
 func reuseItem(g *Graph, k []byte, item Item, name string, m *Manifest) error {
-	plain, e := readItem(g.c, g.baseline.Point, item)
+	source, e := verifiedBlob(g.c, g.baseline.Point, k, item)
 	if e != nil {
 		return e
 	}
-	if e = put(g.c, k, name, bytes.NewReader(plain), m); e != nil {
-		return e
+	for _, base := range []string{g.c.Primary, g.c.Secondary} {
+		if base == "" {
+			continue
+		}
+		dest := filepath.Join(repo(g.c, base), "blobs", item.Blob)
+		if source != dest {
+			if e = publishBlob(k, source, dest, item); e != nil {
+				return e
+			}
+		}
 	}
-	n := &m.Items[len(m.Items)-1]
-	n.SourceID = item.SourceID
-	n.Version = item.Version
+	item.Name = name
+	recordItem(m, item)
 	m.Point.Reused++
 	return nil
 }

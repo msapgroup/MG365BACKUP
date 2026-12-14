@@ -179,7 +179,7 @@ func newCert(c Customer) error {
 func b64(b []byte) string    { return base64.RawURLEncoding.EncodeToString(b) }
 func jsonBytes(v any) []byte { b, _ := json.Marshal(v); return b }
 
-var httpClient = &http.Client{Timeout: 10 * time.Minute, CheckRedirect: func(r *http.Request, via []*http.Request) error {
+var httpClient = &http.Client{Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, DialContext: (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext, TLSHandshakeTimeout: 30 * time.Second, ResponseHeaderTimeout: 2 * time.Minute, IdleConnTimeout: 90 * time.Second, ForceAttemptHTTP2: true}, CheckRedirect: func(r *http.Request, via []*http.Request) error {
 	if r.URL.Scheme != "https" || len(via) > 5 {
 		return errors.New("unsafe redirect")
 	}
@@ -325,7 +325,7 @@ func (g *Graph) each(ctx context.Context, path string, fn func(Obj) error) error
 			Value []Obj  `json:"value"`
 			Next  string `json:"@odata.nextLink"`
 		}
-		e = json.NewDecoder(io.LimitReader(r, 64<<20)).Decode(&p)
+		e = json.NewDecoder(r).Decode(&p)
 		r.Close()
 		if e != nil {
 			return e
@@ -408,46 +408,6 @@ func unseal(k, raw []byte) ([]byte, error) {
 	return a.Open(nil, raw[:a.NonceSize()], raw[a.NonceSize():], nil)
 }
 
-const maxItem = 128 << 20
-
-func put(c Customer, k []byte, name string, r io.Reader, m *Manifest) error {
-	b, e := io.ReadAll(io.LimitReader(r, maxItem+1))
-	if e != nil {
-		return e
-	}
-	if len(b) > maxItem {
-		return errors.New("item exceeds 128 MiB preview limit: " + name)
-	}
-	h := sha256.Sum256(b)
-	hash := hex.EncodeToString(h[:])
-	enc, e := seal(k, b)
-	if e != nil {
-		return e
-	}
-	for _, base := range []string{c.Primary, c.Secondary} {
-		if base == "" {
-			continue
-		}
-		p := filepath.Join(repo(c, base), "blobs", hash)
-		old, e := os.ReadFile(p)
-		if e == nil {
-			plain, er := unseal(k, old)
-			if er != nil || sha256.Sum256(plain) != h {
-				return errors.New("existing blob failed integrity check")
-			}
-		} else if os.IsNotExist(e) {
-			if e = atomic(p, enc); e != nil {
-				return e
-			}
-		} else {
-			return e
-		}
-	}
-	m.Items = append(m.Items, Item{Name: name, Blob: hash, Size: int64(len(b))})
-	m.Point.Bytes += int64(len(b))
-	m.Point.Count++
-	return nil
-}
 func pull(ctx context.Context, g *Graph, k []byte, path, name string, m *Manifest) error {
 	r, e := g.get(ctx, path)
 	if e != nil {
@@ -460,9 +420,14 @@ func putObj(g *Graph, k []byte, o Obj, name string, m *Manifest) error {
 	return put(g.c, k, name, bytes.NewReader(jsonBytes(o)), m)
 }
 func walkDrive(ctx context.Context, g *Graph, k []byte, drive, folder, prefix string, m *Manifest, depth int) error {
-	if depth > 100 {
-		return errors.New("folder nesting limit exceeded")
+	return walkDriveTree(ctx, g, k, drive, folder, prefix, m, map[string]bool{})
+}
+func walkDriveTree(ctx context.Context, g *Graph, k []byte, drive, folder, prefix string, m *Manifest, ancestors map[string]bool) error {
+	if ancestors[folder] {
+		return errors.New("cyclic drive folder reference")
 	}
+	ancestors[folder] = true
+	defer delete(ancestors, folder)
 	return g.each(ctx, "/drives/"+seg(drive)+"/"+folder+"/children?$select=id,name,file,folder,package,eTag", func(o Obj) error {
 		item := str(o, "id")
 		name := prefix + "/" + fileName(str(o, "name"))
@@ -470,7 +435,7 @@ func walkDrive(ctx context.Context, g *Graph, k []byte, drive, folder, prefix st
 			return errors.New("missing drive item ID")
 		}
 		if o["folder"] != nil {
-			return walkDrive(ctx, g, k, drive, "items/"+seg(item), name, m, depth+1)
+			return walkDriveTree(ctx, g, k, drive, "items/"+seg(item), name, m, ancestors)
 		}
 		if o["file"] == nil {
 			return fmt.Errorf("unsupported drive item %s", name)
@@ -487,9 +452,6 @@ func chosen(list []string, fn func(string) error) error {
 	for _, x := range list {
 		if e := fn(x); e != nil {
 			errs = append(errs, e.Error())
-			if len(errs) >= 10 {
-				break
-			}
 		}
 	}
 	if len(errs) > 0 {
@@ -619,8 +581,7 @@ func runBackup(cid string, selected string, requested string) {
 	active[cid] = true
 	mu.Unlock()
 	defer func() { mu.Lock(); delete(active, cid); mu.Unlock() }()
-	ctx, cancel := context.WithTimeout(context.Background(), 24*time.Hour)
-	defer cancel()
+	ctx := context.Background()
 	g := Graph{c: c}
 	k, keyErr := key(c)
 	for _, s := range c.Enabled {
@@ -721,35 +682,6 @@ func readManifest(c Customer, p Point) (Manifest, error) {
 	}
 	return Manifest{}, last
 }
-func readItem(c Customer, p Point, item Item) ([]byte, error) {
-	if !regexp.MustCompile(`^[a-f0-9]{64}$`).MatchString(item.Blob) {
-		return nil, errors.New("invalid blob hash")
-	}
-	k, e := key(c)
-	if e != nil {
-		return nil, e
-	}
-	var last error = errors.New("no repository available")
-	for _, base := range []string{p.Root, p.Secondary} {
-		if base == "" {
-			continue
-		}
-		b, e := os.ReadFile(filepath.Join(repo(c, base), "blobs", item.Blob))
-		if e == nil {
-			var plain []byte
-			plain, e = unseal(k, b)
-			if e == nil {
-				h := sha256.Sum256(plain)
-				if hex.EncodeToString(h[:]) == item.Blob && int64(len(plain)) == item.Size {
-					return plain, nil
-				}
-				e = errors.New("integrity mismatch")
-			}
-		}
-		last = e
-	}
-	return nil, last
-}
 func restoreZip(c Customer, p Point, w io.Writer) error { return restoreSelected(c, p, nil, w) }
 func restoreSelected(c Customer, p Point, indices []int, w io.Writer) error {
 	m, e := readManifest(c, p)
@@ -770,13 +702,17 @@ func restoreSelected(c Customer, p Point, indices []int, w io.Writer) error {
 		}
 		m.Items = selected
 	}
+	k, e := key(c)
+	if e != nil {
+		return e
+	}
 	z := zip.NewWriter(w)
 	used := map[string]int{}
 	for _, item := range m.Items {
 		if len(item.Blob) != 64 || !regexp.MustCompile(`^[a-f0-9]{64}$`).MatchString(item.Blob) {
 			return errors.New("invalid blob hash")
 		}
-		plain, err := readItem(c, p, item)
+		source, err := verifiedBlob(c, p, k, item)
 		if err != nil {
 			return err
 		}
@@ -794,7 +730,7 @@ func restoreSelected(c Customer, p Point, indices []int, w io.Writer) error {
 		if e != nil {
 			return e
 		}
-		if _, e = f.Write(plain); e != nil {
+		if e = decodeBlob(k, source, item, f); e != nil {
 			return e
 		}
 	}
@@ -1236,7 +1172,12 @@ func api(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			item := m.Items[a.Items[0]]
-			plain, e := readItem(cc, p, item)
+			k, e := key(cc)
+			if e != nil {
+				fail(e)
+				return
+			}
+			source, e := verifiedBlob(cc, p, k, item)
 			if e != nil {
 				fail(e)
 				return
@@ -1248,7 +1189,13 @@ func api(w http.ResponseWriter, r *http.Request) {
 			}
 			w.Header().Set("Content-Type", "application/octet-stream")
 			w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+url.PathEscape(filepath.Base(item.Name)))
-			w.Write(plain)
+			w.Header().Set("Content-Length", strconv.FormatInt(item.Size, 10))
+			mu.Unlock()
+			e = decodeBlob(k, source, item, w)
+			mu.Lock()
+			if e != nil {
+				log.Print("download interrupted: ", e)
+			}
 			return
 		}
 		if a.Action == "export" && len(a.Items) == 0 {
