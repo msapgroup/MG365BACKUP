@@ -1,5 +1,7 @@
 # MG365 Backup — Windows x64 test build 0.2
 
+**[Microsoft 365 setup — illustrated step-by-step guide](docs/MICROSOFT-365-SETUP.md)** (includes application screenshots and Microsoft Entra portal examples).
+
 **Your Data. Your Backup. Your Control.**
 
 MG365 Backup is a self-hosted Microsoft 365 archive and recovery application for businesses and MSPs. Customer data is downloaded through authorized Microsoft Graph endpoints to storage you control. No Microsoft 365 Backup Storage subscription is required for this implementation. Powered By: [MSAPGROUP LLC](https://msapgroupllc.com).
